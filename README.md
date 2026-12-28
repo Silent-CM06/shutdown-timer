@@ -29,3 +29,24 @@ py -3 shutdown_timer.py --cancel     :: 取消已排定的计划
 - 取消通过 `shutdown /a` 实现。
 - 计划信息保存在 `%USERPROFILE%\.shutdown_timer_state.json`，重新打开程序可恢复显示；取消或到期后自动清除。
 - 已知限制：注销、睡眠、休眠不支持倒计时延时，未纳入本工具；定时精度为秒级，系统休眠期间不计时（`shutdown /t` 基于运行时间）。
+
+## Steam 下载完成后关机
+
+双击 **`启动Steam下载完成关机.bat`** 打开专用监控窗口：
+
+1. 自动识别 Steam 当前下载任务（读取 `steamapps\downloading\<appid>` 以及 `appmanifest_<appid>.acf` 中的游戏名），并显示进度（BytesDownloaded / BytesToDownload）。
+2. 点击 **开始监控**。程序每 1 秒检查一次；下载完成后按设定（关机 / 重启，延迟 N 秒，默认 60 秒）安排系统定时任务。
+3. 倒计时期间可点击 **取消关机** 撤销（调用 `shutdown /a`）。
+
+完成判定（两路信号，任一命中即视为完成）：
+
+- `appmanifest_<appid>.acf` 的 `StateFlags` 含位 4（Fully Installed），且 `BytesDownloaded >= BytesToDownload`；
+- `logs\content_log.txt` 新增行出现 `AppID <id> state changed : ... Fully Installed ...`（排除 `Update Required` / `Files Missing` / `Uninstalling` 等干扰行）。
+
+注意：
+
+- 需要保持本窗口开着（可最小化）；关闭窗口不会撤销已经安排的关机倒计时，请用「取消关机」。
+- 仅读取 Steam 本地文件，不修改 Steam 配置、不注入进程。
+- 若下载被暂停或取消，程序会继续等待该任务恢复；若想放弃，点「停止监控」。
+- 本功能复用 `shutdown_timer.py`，两个文件需放在同一目录。
+
