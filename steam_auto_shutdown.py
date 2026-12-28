@@ -278,6 +278,22 @@ def fmt_gb(n: int) -> str:
     return "%.1f GB" % (n / 1e9)
 
 
+def state_label(p: dict) -> str:
+    """把 StateFlags 翻译成中文状态文案。"""
+    flags = p.get("stateflags", 0)
+    if flags & (ST_UPDATE_RUNNING | ST_UPDATE_STARTED):
+        if p.get("total", 0) > 0:
+            return "更新中 %s/%s" % (fmt_gb(p.get("downloaded", 0)), fmt_gb(p["total"]))
+        return "更新中"
+    if flags & ST_UPDATE_PAUSED:
+        return "已暂停"
+    if flags & ST_UPDATE_QUEUED:
+        return "排队中"
+    if flags & ST_UPDATE_REQUIRED:
+        return "待更新"
+    return "状态 %d" % flags
+
+
 # ---------------------------------------------------------------- GUI
 class SteamShutdownApp(tk.Tk):
     def __init__(self) -> None:
@@ -299,6 +315,7 @@ class SteamShutdownApp(tk.Tk):
         self._tick_n = 0
         self._done = False
         self._phase = "target"
+        self._last_queue_text = ""
 
         self._build_ui()
         self._discover()
@@ -441,11 +458,28 @@ class SteamShutdownApp(tk.Tk):
     def _refresh_queue_text(self) -> None:
         pending = scan_pending(self._libs) if self._libs else []
         if pending:
-            names = [p.get("name") or ("AppID %d" % p["appid"]) for p in pending]
-            short = "、".join(names[:3]) + (" 等" if len(names) > 3 else "")
-            self.queue_var.set("更新队列：%d 个 · %s" % (len(pending), short))
+            lines = ["更新队列（%d 个，Steam 未公开先后顺序）：" % len(pending)]
+            for p in pending:
+                nm = p.get("name") or ("AppID %d" % p["appid"])
+                lines.append("· %s — %s" % (nm, state_label(p)))
+            text = "\n".join(lines)
         else:
-            self.queue_var.set("更新队列：无")
+            text = "更新队列：无"
+        if text != self._last_queue_text:
+            self._last_queue_text = text
+            self.queue_var.set(text)
+            self.after_idle(self._autosize)
+
+    def _autosize(self) -> None:
+        """队列行数变化时按内容调整窗口高度。"""
+        try:
+            self.update_idletasks()
+            w = max(int(520 * self._scale), self.winfo_reqwidth())
+            h = self.winfo_reqheight() + int(8 * self._scale)
+            if (self.winfo_width(), self.winfo_height()) != (w, h):
+                self.geometry("%dx%d" % (w, h))
+        except tk.TclError:
+            pass
 
     # ---------------- 交互
     def on_start(self) -> None:
