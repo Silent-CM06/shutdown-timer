@@ -316,6 +316,8 @@ class SteamShutdownApp(tk.Tk):
         self._done = False
         self._phase = "target"
         self._last_queue_text = ""
+        self._stopped = False
+        self._tick_job = None
 
         self._build_ui()
         self._discover()
@@ -326,7 +328,7 @@ class SteamShutdownApp(tk.Tk):
         h = self.winfo_reqheight() + int(8 * self._scale)
         self.geometry("%dx%d" % (w, h))
         self.minsize(int(480 * self._scale), h)
-        self.after(500, self._tick)
+        self._tick_job = self.after(500, self._tick)
 
     # ---------------- 发现 Steam
     def _discover(self) -> None:
@@ -427,21 +429,38 @@ class SteamShutdownApp(tk.Tk):
         if not self._libs:
             self.task_label.configure(text="未找到 steamapps 目录")
             return
+        self._refresh_idle()
+
+    def _refresh_idle(self) -> None:
+        """未开启监控时也持续刷新任务卡片与队列（仅展示，不触发任何动作）。"""
         self._refresh_queue_text()
         cands = scan_downloads(self._libs)
+        pending = None
         if cands:
             self._display(cands[0])
-            self.status_var.set("已检测到下载任务")
-            self.detail_var.set("点击「开始监控」即可在下载完成后自动关机。")
         else:
             pending = scan_pending(self._libs)
             if pending:
                 self._display(pending[0])
-                self.status_var.set("已检测到待更新任务")
-                self.detail_var.set("Steam 还没开始下载；点击「开始监控」后会等待它开始并完成。")
             else:
                 self.task_label.configure(text="当前没有 Steam 下载任务")
-                self.progress_var.set("在 Steam 中开始下载后，再点击「开始监控」")
+                self.progress.configure(value=0)
+                self.progress_var.set("Steam 开始下载后这里会自动显示进度")
+
+        if self._monitoring or self._deadline is not None or self._done:
+            return
+        if self._stopped:
+            self.status_var.set("已停止监控")
+            self.detail_var.set("仅实时显示任务与队列，不会自动关机；点击「开始监控」可重新启用。")
+        elif cands:
+            self.status_var.set("未开始监控 · 已检测到下载任务")
+            self.detail_var.set("点击「开始监控」即可在下载完成后自动关机。")
+        elif pending:
+            self.status_var.set("未开始监控 · 已检测到待更新任务")
+            self.detail_var.set("Steam 还没开始下载；点击「开始监控」后会等待它开始并完成。")
+        else:
+            self.status_var.set("未开始监控")
+            self.detail_var.set("当前没有 Steam 下载任务；Steam 开始下载后这里会自动显示。")
 
     def _display(self, info: dict) -> None:
         name = info.get("name") or ("AppID %d" % info["appid"])
@@ -492,6 +511,7 @@ class SteamShutdownApp(tk.Tk):
             return
         self._monitoring = True
         self._done = False
+        self._stopped = False
         self._phase = "target"
         self._target_id = None
         self._phase = "target"
@@ -504,6 +524,7 @@ class SteamShutdownApp(tk.Tk):
 
     def on_stop(self) -> None:
         self._monitoring = False
+        self._stopped = True
         self._phase = "target"
         self.status_var.set("已停止监控")
         self.detail_var.set("不会再自动执行关机（已计划倒计时中的除外，请点「取消关机」撤销）。")
@@ -641,9 +662,12 @@ class SteamShutdownApp(tk.Tk):
     def _tick(self) -> None:
         self._wrap_detail()
         self._tick_n += 1
-        if self._monitoring and self._tick_n % 2 == 0:  # 约每 1 秒轮询一次
+        if self._tick_n % 2 == 0:  # 约每 1 秒刷新一次
             try:
-                self._poll_once()
+                if self._monitoring:
+                    self._poll_once()
+                else:
+                    self._refresh_idle()
             except Exception:
                 pass
         if self._deadline is not None:
@@ -654,7 +678,16 @@ class SteamShutdownApp(tk.Tk):
             else:
                 self.detail_var.set("已到时间，系统正在执行关机/重启。")
                 self._deadline = None
-        self.after(500, self._tick)
+        self._tick_job = self.after(500, self._tick)
+
+    def destroy(self) -> None:
+        try:
+            if self._tick_job is not None:
+                self.after_cancel(self._tick_job)
+                self._tick_job = None
+        except Exception:
+            pass
+        super().destroy()
 
 
 if __name__ == "__main__":
