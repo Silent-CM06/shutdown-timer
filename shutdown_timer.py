@@ -106,6 +106,47 @@ def clear_state() -> None:
         pass
 
 
+class PlanStore:
+    """两个页签共享的「当前已排定的关机/重启计划」。
+
+    任一页签设定或取消时调用 set()/clear()，通过回调通知另一页签刷新界面。
+    """
+
+    def __init__(self) -> None:
+        saved = load_state()
+        self.deadline: float | None = saved["deadline"] if saved else None
+        self.action: str = saved["action"] if saved else "shutdown"
+        self.force: bool = bool(saved.get("force")) if saved else False
+        self.source: str | None = "timer" if saved else None  # 'timer' | 'steam'
+        self._listeners: list = []
+
+    def add_listener(self, fn) -> None:
+        self._listeners.append(fn)
+
+    def _notify(self) -> None:
+        for fn in list(self._listeners):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def set(self, deadline: float, action: str, force: bool, source: str) -> None:
+        self.deadline = deadline
+        self.action = action
+        self.force = force
+        self.source = source
+        save_state(deadline, action, force)
+        self._notify()
+
+    def clear(self) -> None:
+        self.deadline = None
+        self.action = "shutdown"
+        self.force = False
+        self.source = None
+        clear_state()
+        self._notify()
+
+
 # ---------------------------------------------------------------- 计算辅助
 def next_occurrence(hour: int, minute: int) -> float:
     """返回下一个 hour:minute 的时间戳；若今天已过则取明天。"""
@@ -405,10 +446,10 @@ def state_label(p: dict) -> str:
 class SchedulePanel(ttk.Frame):
     """「定时关机」页签。"""
 
-    def __init__(self, master) -> None:
+    def __init__(self, master, plan: PlanStore) -> None:
         super().__init__(master, padding=(18, 14, 18, 12))
         self._scale = _dpi_scale()
-        self._state = load_state()
+        self._plan = plan
         self._tick_job: str | None = None
         self._build_ui()
         self._refresh_status()
@@ -549,19 +590,18 @@ class SchedulePanel(ttk.Frame):
         force = self.force_var.get()
 
         # 已存在计划时先取消，避免叠加
-        if self._state:
+        if self._plan.deadline is not None:
             abort_power()
         ok, out = schedule_power(action, seconds, force)
         if not ok:
             messagebox.showerror("设定失败", out or "系统拒绝了该定时任务。")
             return
 
-        self._state = {"deadline": deadline, "action": action, "force": force}
-        save_state(deadline, action, force)
+        self._plan.set(deadline, action, force, "timer")
         self._refresh_status()
 
     def on_cancel(self) -> None:
-        if not self._state:
+        if self._plan.deadline is None:
             # 也尝试取消外部设定的计划
             ok, out = abort_power()
             if ok:
@@ -571,14 +611,12 @@ class SchedulePanel(ttk.Frame):
             return
         ok, out = abort_power()
         if ok:
-            self._state = None
-            clear_state()
+            self._plan.clear()
             self._refresh_status()
             messagebox.showinfo("已取消", "定时任务已取消。")
         else:
             messagebox.showerror("取消失败", out or "无法取消，可能任务已执行或已被外部终止。")
-            self._state = None
-            clear_state()
+            self._plan.clear()
             self._refresh_status()
 
     def on_about(self) -> None:
@@ -597,23 +635,31 @@ class SchedulePanel(ttk.Frame):
 
     # ---------------- 状态刷新
     def _refresh_status(self) -> None:
-        if not self._state or self._state.get("deadline", 0) <= time.time():
-            self._state = None
-            clear_state()
+        deadline = self._plan.deadline
+        if deadline is None or deadline <= time.time():
+            if deadline is not None:
+                self._plan.clear()  # 已到期，清掉共享计划（会通知另一页签）
             self.status_label.configure(text="尚未设定定时任务", foreground=MUTED)
             self.detail_label.configure(text="选择模式并设定时间后，点击「开始定时」。")
             return
 
-        action_cn = {"shutdown": "关机", "restart": "重启"}[self._state["action"]]
-        target = datetime.fromtimestamp(self._state["deadline"])
-        remain = self._state["deadline"] - time.time()
+        action_cn = {"shutdown": "关机", "restart": "重启"}[self._plan.action]
+        target = datetime.fromtimestamp(deadline)
+        remain = deadline - time.time()
         when = target.strftime("%m月%d日 %H:%M:%S")
         if target.date() != datetime.now().date() and remain < 86400:
             when = "明天 " + target.strftime("%H:%M:%S")
         self.status_label.configure(
             text=f"已排定：{when} {action_cn}", foreground=OK_COLOR)
-        self.detail_label.configure(
-            text=f"剩余 {fmt_remaining(remain)}　·　关闭本窗口不会取消计划")
+        if self._plan.source == "steam":
+            self.detail_label.configure(
+                text=f"剩余 {fmt_remaining(remain)}　·　来自「Steam 下载完成」页签")
+        else:
+            self.detail_label.configure(
+                text=f"剩余 {fmt_remaining(remain)}　·　关闭本窗口不会取消计划")
+
+    def _on_plan_changed(self) -> None:
+        self._refresh_status()
 
     def _tick(self) -> None:
         self._refresh_status()
@@ -631,15 +677,16 @@ class SchedulePanel(ttk.Frame):
 class SteamPanel(ttk.Frame):
     """「Steam 下载完成」页签。"""
 
-    def __init__(self, master) -> None:
+    def __init__(self, master, plan: PlanStore) -> None:
         super().__init__(master, padding=(18, 14, 18, 12))
         self._scale = _dpi_scale()
+        self._plan = plan
 
         self._steam_root: str | None = None
         self._libs: list[str] = []
         self._monitoring = False
         self._target_id: int | None = None
-        self._deadline: float | None = None
+        self._done_deadline: float | None = None
         self._logw: ContentLogWatcher | None = None
         self._tick_n = 0
         self._done = False
@@ -749,7 +796,16 @@ class SteamPanel(ttk.Frame):
                 self.progress.configure(value=0)
                 self.progress_var.set("Steam 开始下载后这里会自动显示进度")
 
-        if self._monitoring or self._deadline is not None or self._done:
+        if self._monitoring or self._done:
+            return
+        plan_deadline = self._plan.deadline
+        if plan_deadline is not None and plan_deadline > time.time():
+            act = "关机" if self._plan.action == "shutdown" else "重启"
+            when = datetime.fromtimestamp(plan_deadline).strftime("%m月%d日 %H:%M:%S")
+            src = "「Steam 下载完成」" if self._plan.source == "steam" else "「定时关机」页签"
+            self.status_var.set("已排定：%s %s（来自%s）" % (when, act, src))
+            self.detail_var.set("剩余 %s · 点「取消关机」可撤销"
+                                % fmt_remaining(plan_deadline - time.time()))
             return
         if self._stopped:
             self.status_var.set("已停止监控")
@@ -800,7 +856,7 @@ class SteamPanel(ttk.Frame):
 
     # ---------------- 交互
     def on_start(self) -> None:
-        if self._deadline is not None and self._deadline > time.time():
+        if self._plan.deadline is not None and self._plan.deadline > time.time():
             messagebox.showinfo("已有计划中的关机", "已安排定时关机/重启，请先点击「取消关机」撤销，再重新开始监控。")
             return
         self._discover()
@@ -810,10 +866,9 @@ class SteamPanel(ttk.Frame):
         self._monitoring = True
         self._done = False
         self._stopped = False
+        self._done_deadline = None
         self._phase = "target"
         self._target_id = None
-        self._phase = "target"
-        self._deadline = None
         log_path = os.path.join(self._steam_root, "logs", "content_log.txt")
         self._logw = ContentLogWatcher(log_path) if os.path.isfile(log_path) else None
         self.status_var.set("监控中…")
@@ -829,15 +884,31 @@ class SteamPanel(ttk.Frame):
 
     def on_cancel(self) -> None:
         abort_power()
-        if self._deadline is not None or self._done:
-            self._deadline = None
+        if self._plan.deadline is not None or self._done:
             self._done = False
+            self._done_deadline = None
             self._phase = "target"
+            self._plan.clear()  # 同步通知「定时关机」页签
             self.status_var.set("已取消定时的关机")
-            self.detail_var.set("已撤销之前安排的关机/重启；如需继续等待请重新点击「开始监控」。")
+            self.detail_var.set("已撤销之前安排的关机/重启，另一个页签已同步；如需继续等待请重新点击「开始监控」。")
         else:
             self.status_var.set("当前没有计划中的关机")
             self.detail_var.set("尚未触发过自动关机。")
+
+    def _on_plan_changed(self) -> None:
+        """共享计划发生变化（另一页签设定或取消）时同步本页状态。"""
+        if not self._done:
+            return
+        if self._plan.deadline is None:
+            if self._done_deadline is not None and self._done_deadline <= time.time():
+                return  # 到点执行，不是被取消
+            self._done = False
+            self._done_deadline = None
+            self.status_var.set("已取消定时的关机")
+            self.detail_var.set("另一个页签取消了已排定的关机/重启，本页状态已同步。")
+        elif self._plan.source != "steam":
+            self._done = False
+            self._done_deadline = None
 
     # ---------------- 轮询
     def _poll_once(self) -> None:
@@ -927,20 +998,24 @@ class SteamPanel(ttk.Frame):
 
     def _on_complete(self, info: dict | None) -> None:
         self._monitoring = False
-        self._done = True
         try:
             delay = int(str(self.delay_var.get()).strip())
         except ValueError:
             delay = 60
         delay = max(0, min(1800, delay))
         action = self.action.get()
+        if self._plan.deadline is not None:
+            abort_power()  # 覆盖已有计划前先取消
         ok, out = schedule_power(action, delay, force=False)
         if not ok:
+            self._done = False
             self.status_var.set("下载已完成，但安排关机失败")
             self.detail_var.set(out or "系统拒绝了关机指令。")
             messagebox.showerror("安排关机失败", out or "系统拒绝了关机指令。")
             return
-        self._deadline = time.time() + delay
+        self._done = True
+        self._done_deadline = time.time() + delay
+        self._plan.set(self._done_deadline, action, False, "steam")
         verb = "关机" if action == "shutdown" else "重启"
         self.status_var.set("下载完成 → 已计划 %d 秒后%s" % (delay, verb))
         if info is None:
@@ -968,14 +1043,13 @@ class SteamPanel(ttk.Frame):
                     self._refresh_idle()
             except Exception:
                 pass
-        if self._deadline is not None:
-            remain = self._deadline - time.time()
+        if self._done and self._plan.deadline is not None:
+            remain = self._plan.deadline - time.time()
             if remain > 0:
                 m, s = divmod(int(remain), 60)
                 self.detail_var.set("倒计时 %02d:%02d · 可点击「取消关机」撤销" % (m, s))
             else:
                 self.detail_var.set("已到时间，系统正在执行关机/重启。")
-                self._deadline = None
         self._tick_job = self.after(500, self._tick)
 
     def stop_tick(self) -> None:
@@ -1030,10 +1104,13 @@ class MainApp(tk.Tk):
         self.configure(bg=BG)
         _apply_styles(self)
 
+        self.plan = PlanStore()
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True)
-        self.schedule_panel = SchedulePanel(self.notebook)
-        self.steam_panel = SteamPanel(self.notebook)
+        self.schedule_panel = SchedulePanel(self.notebook, self.plan)
+        self.steam_panel = SteamPanel(self.notebook, self.plan)
+        self.plan.add_listener(self.schedule_panel._on_plan_changed)
+        self.plan.add_listener(self.steam_panel._on_plan_changed)
         self.notebook.add(self.schedule_panel, text="  定时关机  ")
         self.notebook.add(self.steam_panel, text="  Steam 下载完成  ")
         self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self.after_idle(self.autosize))
