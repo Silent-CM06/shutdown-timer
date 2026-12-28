@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 .tmplib/
 build/
-dist/
+dist/*
+!dist/定时关机小工具.exe
 *.spec
 *.miora

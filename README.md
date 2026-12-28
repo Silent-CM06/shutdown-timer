@@ -8,7 +8,7 @@ Windows 下的单文件工具（Python 3 + tkinter，仅标准库与系统自带
 |---|---|
 | `shutdown_timer.py` | 主程序：图形界面（两个页签）+ 命令行模式 |
 | `启动定时关机.bat` | 唯一的批处理：启动脚本（`pyw` 无黑框启动，需要 Python 3） |
-| `dist\定时关机小工具.exe` | 打包好的单文件 exe（不需要 Python 环境，本地生成，未纳入 git） |
+| `dist\定时关机小工具.exe` | 打包好的单文件 exe（约 10.5 MB，不依赖 Python 环境，已纳入仓库） |
 | `gui_preview.png` / `steam_preview.png` / `steam_preview_complete.png` | 界面预览 |
 | `README.md` | 本说明 |
 
@@ -20,6 +20,8 @@ Windows 下的单文件工具（Python 3 + tkinter，仅标准库与系统自带
   产物在 `dist\`。
 - 打包使用 PyInstaller 6.x（Python 3.12）。onefile 首次启动会解压到临时目录，启动比脚本版慢约 1 秒；
   未签名 exe 可能被杀毒软件提示“未知发布者”，选择放行即可。
+- 仓库内 exe 对应提交见 `git log`，校验值（SHA-256）：
+  `5650a5fa208d28c93a09cdcd1c31683fe297f013875c70eb177b42d0164cdd62`。
 
 ## 使用方式
 
