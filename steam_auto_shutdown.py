@@ -117,6 +117,7 @@ def read_manifest(path: str) -> dict | None:
         "total": num("BytesToDownload"),
         "staged": num("BytesStaged"),
         "to_stage": num("BytesToStage"),
+        "scheduled": num("ScheduledAutoUpdate"),
     }
 
 
@@ -170,6 +171,57 @@ def is_complete(info: dict | None) -> bool:
     if not info:
         return False
     return bool(info["stateflags"] & 4) and info["total"] > 0 and info["downloaded"] >= info["total"]
+
+
+# ---------------------------------------------------------------- 待更新/排队检测
+# StateFlags 位定义（Steam EAppState）
+ST_UPDATE_REQUIRED = 2      # UpdateRequired  已被标记需要更新
+ST_FULLY_INSTALLED = 4      # FullyInstalled  已完整安装
+ST_UPDATE_QUEUED = 8        # UpdateQueued    已进入更新队列
+ST_UPDATE_OPTIONAL = 16     # UpdateOptional
+ST_UPDATE_RUNNING = 256     # UpdateRunning   更新进行中
+ST_UPDATE_PAUSED = 512      # UpdatePaused    更新已暂停
+ST_UPDATE_STARTED = 1024    # UpdateStarted   更新已启动
+ST_PENDING_MASK = (ST_UPDATE_REQUIRED | ST_UPDATE_QUEUED | ST_UPDATE_RUNNING
+                   | ST_UPDATE_PAUSED | ST_UPDATE_STARTED)
+
+
+def scan_pending(steamapps_dirs: list[str]) -> list[dict]:
+    """扫描所有库的 appmanifest，返回被 Steam 标记为待更新/排队/更新中的任务。"""
+    out: list[dict] = []
+    seen: set[int] = set()
+    for sa in steamapps_dirs:
+        for path in glob.glob(os.path.join(sa, "appmanifest_*.acf")):
+            m = re.search(r"appmanifest_(\d+)\.acf$", path)
+            if not m:
+                continue
+            appid = int(m.group(1))
+            if appid in seen:
+                continue
+            info = read_manifest(path)
+            if not info:
+                continue
+            seen.add(appid)
+            info["appid"] = info.get("appid") or appid
+            if info.get("stateflags", 0) & ST_PENDING_MASK:
+                out.append(info)
+    out.sort(key=lambda x: x.get("total", 0), reverse=True)
+    return out
+
+
+def has_active_download_dirs(steamapps_dirs: list[str]) -> bool:
+    """downloading 目录下是否还有 <appid> 目录或 state_<appid>_*.patch 文件。"""
+    for sa in steamapps_dirs:
+        dl = os.path.join(sa, "downloading")
+        try:
+            for nm in os.listdir(dl):
+                if re.match(r"^\d+$", nm) and os.path.isdir(os.path.join(dl, nm)):
+                    return True
+                if re.match(r"^state_\d+_\d+\.patch$", nm):
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 # ---------------------------------------------------------------- 日志监听
@@ -246,6 +298,7 @@ class SteamShutdownApp(tk.Tk):
         self._logw: ContentLogWatcher | None = None
         self._tick_n = 0
         self._done = False
+        self._phase = "target"
 
         self._build_ui()
         self._discover()
@@ -325,6 +378,13 @@ class SteamShutdownApp(tk.Tk):
                    font=("Consolas", 11), justify="center", relief="solid", bd=1).pack(side="left", padx=4)
         ttk.Label(opt, text="秒后执行").pack(side="left")
 
+        self.queue_wait = tk.BooleanVar(value=True)
+        ttk.Checkbutton(outer, text="若还有排队/待更新的任务，等它们全部完成后再关机",
+                        variable=self.queue_wait).pack(anchor="w", pady=(0, 2))
+        self.queue_var = tk.StringVar(value="")
+        self.queue_label = ttk.Label(outer, textvariable=self.queue_var, style="Hint.TLabel", justify="left")
+        self.queue_label.pack(anchor="w", pady=(0, 6))
+
         # --- 状态
         self.status_var = tk.StringVar(value="尚未开始监控")
         self.status_label = ttk.Label(outer, textvariable=self.status_var, style="Status.TLabel")
@@ -350,14 +410,21 @@ class SteamShutdownApp(tk.Tk):
         if not self._libs:
             self.task_label.configure(text="未找到 steamapps 目录")
             return
+        self._refresh_queue_text()
         cands = scan_downloads(self._libs)
         if cands:
             self._display(cands[0])
             self.status_var.set("已检测到下载任务")
             self.detail_var.set("点击「开始监控」即可在下载完成后自动关机。")
         else:
-            self.task_label.configure(text="当前没有 Steam 下载任务")
-            self.progress_var.set("在 Steam 中开始下载后，再点击「开始监控」")
+            pending = scan_pending(self._libs)
+            if pending:
+                self._display(pending[0])
+                self.status_var.set("已检测到待更新任务")
+                self.detail_var.set("Steam 还没开始下载；点击「开始监控」后会等待它开始并完成。")
+            else:
+                self.task_label.configure(text="当前没有 Steam 下载任务")
+                self.progress_var.set("在 Steam 中开始下载后，再点击「开始监控」")
 
     def _display(self, info: dict) -> None:
         name = info.get("name") or ("AppID %d" % info["appid"])
@@ -371,6 +438,15 @@ class SteamShutdownApp(tk.Tk):
             self.progress.configure(value=0)
             self.progress_var.set("—")
 
+    def _refresh_queue_text(self) -> None:
+        pending = scan_pending(self._libs) if self._libs else []
+        if pending:
+            names = [p.get("name") or ("AppID %d" % p["appid"]) for p in pending]
+            short = "、".join(names[:3]) + (" 等" if len(names) > 3 else "")
+            self.queue_var.set("更新队列：%d 个 · %s" % (len(pending), short))
+        else:
+            self.queue_var.set("更新队列：无")
+
     # ---------------- 交互
     def on_start(self) -> None:
         if self._deadline is not None and self._deadline > time.time():
@@ -382,7 +458,9 @@ class SteamShutdownApp(tk.Tk):
             return
         self._monitoring = True
         self._done = False
+        self._phase = "target"
         self._target_id = None
+        self._phase = "target"
         self._deadline = None
         log_path = os.path.join(self._steam_root, "logs", "content_log.txt")
         self._logw = ContentLogWatcher(log_path) if os.path.isfile(log_path) else None
@@ -392,6 +470,7 @@ class SteamShutdownApp(tk.Tk):
 
     def on_stop(self) -> None:
         self._monitoring = False
+        self._phase = "target"
         self.status_var.set("已停止监控")
         self.detail_var.set("不会再自动执行关机（已计划倒计时中的除外，请点「取消关机」撤销）。")
 
@@ -400,6 +479,7 @@ class SteamShutdownApp(tk.Tk):
         if self._deadline is not None or self._done:
             self._deadline = None
             self._done = False
+            self._phase = "target"
             self.status_var.set("已取消定时的关机")
             self.detail_var.set("已撤销之前安排的关机/重启；如需继续等待请重新点击「开始监控」。")
         else:
@@ -410,13 +490,24 @@ class SteamShutdownApp(tk.Tk):
     def _poll_once(self) -> None:
         if not self._monitoring:
             return
+        self._refresh_queue_text()
+
+        if self._phase == "queue":
+            self._poll_queue()
+            return
+
         if self._target_id is None:
             cands = scan_downloads(self._libs)
-            if not cands:
-                self.status_var.set("监控中 · 等待下载任务")
-                self.detail_var.set("未检测到正在下载的 Steam 任务；Steam 开始下载后会自动锁定该任务。")
-                return
-            self._target_id = cands[0]["appid"]
+            if cands:
+                self._target_id = cands[0]["appid"]
+            else:
+                pending = scan_pending(self._libs)
+                if pending:
+                    self._target_id = pending[0]["appid"]
+                else:
+                    self.status_var.set("监控中 · 等待下载任务")
+                    self.detail_var.set("未检测到正在下载的 Steam 任务；Steam 开始下载后会自动锁定该任务。")
+                    return
 
         mf = find_manifest(self._libs, self._target_id)
         info = read_manifest(mf) if mf else None
@@ -432,16 +523,54 @@ class SteamShutdownApp(tk.Tk):
             self.task_label.configure(text="AppID %d（等待 manifest 生成…）" % self._target_id)
 
         if is_complete(info) or log_done:
-            self._on_complete(info)
+            self._on_target_complete(info)
             return
 
-        # 未完成：区分下载中 / 暂停
+        # 未完成：区分下载中 / 暂停 / 等待
         if info is None:
             self.status_var.set("监控中 · 等待下载数据")
-        elif info["stateflags"] & 2 and info["downloaded"] < info["total"]:
+        elif info["stateflags"] & (ST_UPDATE_RUNNING | ST_UPDATE_STARTED):
             self.status_var.set("监控中 · 等待下载完成")
+        elif info["stateflags"] & ST_UPDATE_PAUSED:
+            self.status_var.set("监控中 · 下载已暂停，等待恢复")
         else:
             self.status_var.set("监控中 · 等待下载完成")
+
+    def _on_target_complete(self, info: dict | None) -> None:
+        """当前任务完成：若开启队列等待且还有别的待更新任务，进入队列阶段继续等。"""
+        if self.queue_wait.get():
+            pending = [p for p in scan_pending(self._libs) if p["appid"] != self._target_id]
+            if pending or has_active_download_dirs(self._libs):
+                self._phase = "queue"
+                self.status_var.set("当前下载已完成 · 等待队列中剩余的更新…")
+                self.detail_var.set("队列中的更新全部完成后才会执行关机/重启。")
+                return
+        self._on_complete(info)
+
+    def _poll_queue(self) -> None:
+        pending = [p for p in scan_pending(self._libs) if p["appid"] != self._target_id]
+        if not pending and not has_active_download_dirs(self._libs):
+            self._phase = "target"
+            self._on_complete(None)
+            return
+
+        active = None
+        for p in pending:
+            if p["stateflags"] & (ST_UPDATE_RUNNING | ST_UPDATE_STARTED):
+                active = p
+                break
+        if active is None and pending:
+            active = pending[0]
+        if active is not None:
+            self._display(active)
+
+        names = [p.get("name") or ("AppID %d" % p["appid"]) for p in pending]
+        self.status_var.set("当前下载已完成 · 队列中还有 %d 个待更新" % len(pending))
+        if names:
+            short = "、".join(names[:4]) + (" 等" if len(names) > 4 else "")
+            self.detail_var.set("待更新：" + short)
+        else:
+            self.detail_var.set("等待下载目录清理完成…")
 
     def _on_complete(self, info: dict | None) -> None:
         self._monitoring = False
@@ -459,14 +588,19 @@ class SteamShutdownApp(tk.Tk):
             messagebox.showerror("安排关机失败", out or "系统拒绝了关机指令。")
             return
         self._deadline = time.time() + delay
-        name = (info or {}).get("name") or ("AppID %s" % self._target_id)
         verb = "关机" if action == "shutdown" else "重启"
         self.status_var.set("下载完成 → 已计划 %d 秒后%s" % (delay, verb))
-        self.detail_var.set("%s 已下载完成。倒计时期间可点击「取消关机」撤销。" % name)
+        if info is None:
+            self.detail_var.set("全部下载与更新已完成。倒计时期间可点击「取消关机」撤销。")
+        else:
+            name = info.get("name") or ("AppID %s" % self._target_id)
+            self.detail_var.set("%s 已下载完成。倒计时期间可点击「取消关机」撤销。" % name)
 
     def _wrap_detail(self) -> None:
         try:
-            self.detail_label.configure(wraplength=max(200, self.winfo_width() - int(40 * self._scale)))
+            w = max(200, self.winfo_width() - int(40 * self._scale))
+            self.detail_label.configure(wraplength=w)
+            self.queue_label.configure(wraplength=w)
         except tk.TclError:
             pass
 

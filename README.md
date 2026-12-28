@@ -43,6 +43,25 @@ py -3 shutdown_timer.py --cancel     :: 取消已排定的计划
 - `appmanifest_<appid>.acf` 的 `StateFlags` 含位 4（Fully Installed），且 `BytesDownloaded >= BytesToDownload`；
 - `logs\content_log.txt` 新增行出现 `AppID <id> state changed : ... Fully Installed ...`（排除 `Update Required` / `Files Missing` / `Uninstalling` 等干扰行）。
 
+### 待更新 / 排队中的更新
+
+程序还会扫描所有库的 `appmanifest_*.acf`，用 `StateFlags` 识别排队中或待更新的任务，并在窗口显示「更新队列：N 个 · 名称…」：
+
+| 位 | 名称 | 含义 |
+|---|---|---|
+| 2 | UpdateRequired | 已被标记需要更新 |
+| 8 | UpdateQueued | 已进入更新队列 |
+| 256 | UpdateRunning | 更新进行中 |
+| 512 | UpdatePaused | 更新已暂停 |
+| 1024 | UpdateStarted | 更新已启动 |
+
+上述任一位被置位即计入队列（位定义来自 Steam 的 EAppState 枚举）。默认勾选「若还有排队/待更新的任务，等它们全部完成后再关机」：当前任务完成后若队列里还有待更新任务，程序会继续等待，直到所有任务都变为 `FullyInstalled(4)` 且 `downloading` 目录清空，才执行关机/重启；取消勾选则当前任务完成即执行。
+
+已知局限：
+
+- Steam 不把下载队列顺序写入磁盘（`config.vdf` 里只有 `DownloadsStoreRecentlyCompleted` 完成记录），因此只能知道「哪些任务待更新/排队/更新中」，无法保证队列的精确先后顺序。
+- 仅带 `UpdateOptional(16)` 的更新（如部分着色器缓存）不计入队列；`ScheduledAutoUpdate` 字段（非 0 表示已排定自动更新时间）已解析但不参与判定。
+
 注意：
 
 - 需要保持本窗口开着（可最小化）；关闭窗口不会撤销已经安排的关机倒计时，请用「取消关机」。
